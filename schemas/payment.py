@@ -16,7 +16,7 @@ class CreatePaymentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     order_id: str | None = Field(default=None, min_length=1, max_length=36)
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(gt=0, lt=10_000_000_000, decimal_places=2)
     currency: Literal["USD", "KHR"] = "USD"
 
 

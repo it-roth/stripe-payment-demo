@@ -1,6 +1,8 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from threading import RLock
+from threading import Lock
+from time import monotonic
+from uuid import uuid4
 
 from fastapi import HTTPException
 
@@ -11,33 +13,45 @@ class PaymentRecord:
     order_id: str
     amount: Decimal
     currency: str
-    method: str
-    status: str
-    transaction_reference: str | None
-    checkout_url: str | None
+    method: str = "STRIPE"
+    status: str = "PENDING"
+    transaction_reference: str | None = None
+    checkout_url: str | None = None
+    creating: bool = True
+    started_at: float = field(default_factory=monotonic)
 
 
 class PaymentStore:
     def __init__(self) -> None:
-        self._lock = RLock()
+        self._lock = Lock()
         self._payments: dict[str, PaymentRecord] = {}
         self._webhook_event_ids: set[str] = set()
 
-    def clear(self) -> None:
+    def reserve(self, order_id: str, amount: Decimal, currency: str) -> PaymentRecord:
+        """Reuse a pending attempt and allow only one creator per order."""
         with self._lock:
-            self._payments.clear()
-            self._webhook_event_ids.clear()
-
-    def create(self, payment: PaymentRecord) -> PaymentRecord:
-        with self._lock:
-            for existing in self._payments.values():
-                if existing.order_id != payment.order_id:
+            for payment in self._payments.values():
+                if payment.order_id != order_id:
                     continue
-                if existing.status == "PAID":
-                    raise HTTPException(status_code=409, detail="This order has already been paid")
-                if existing.status == "PENDING":
-                    raise HTTPException(status_code=409, detail="This order already has a pending payment")
-            self._payments[payment.id] = replace(payment)
+                if payment.status == "PAID":
+                    raise HTTPException(409, "This order has already been paid")
+                if payment.status != "PENDING":
+                    continue
+                if (payment.amount, payment.currency) != (amount, currency):
+                    raise HTTPException(409, "Pending order has a different amount or currency")
+                if payment.checkout_url:
+                    return replace(payment)
+                if payment.creating:
+                    raise HTTPException(409, "Checkout creation in progress. Retry the same order.")
+                if monotonic() - payment.started_at >= 24 * 3600:
+                    raise HTTPException(
+                        409, "Check this order in Stripe before creating another session"
+                    )
+                payment.creating = True
+                return replace(payment)
+
+            payment = PaymentRecord(str(uuid4()), order_id, amount, currency)
+            self._payments[payment.id] = payment
             return replace(payment)
 
     def get(self, payment_id: str) -> PaymentRecord | None:
@@ -45,77 +59,50 @@ class PaymentStore:
             payment = self._payments.get(payment_id)
             return replace(payment) if payment else None
 
-    def set_checkout_session(
+    def finish_creation(
         self,
         payment_id: str,
-        reference: str,
-        checkout_url: str,
+        *,
+        session_id: str | None = None,
+        checkout_url: str | None = None,
+        rejected: bool = False,
     ) -> PaymentRecord:
         with self._lock:
-            payment = self._payments.get(payment_id)
-            if payment is None:
-                raise HTTPException(status_code=404, detail="Payment not found")
-            payment.transaction_reference = reference
-            payment.checkout_url = checkout_url
-            return replace(payment)
-
-    def update_pending(
-        self,
-        payment_id: str,
-        status: str,
-        reference: str | None = None,
-    ) -> PaymentRecord:
-        with self._lock:
-            payment = self._payments.get(payment_id)
-            if payment is None:
-                raise HTTPException(status_code=404, detail="Payment not found")
-            if payment.status == "PENDING":
-                payment.status = status
-                if reference:
-                    payment.transaction_reference = reference
+            payment = self._payments[payment_id]
+            payment.creating = False
+            if checkout_url:
+                payment.checkout_url = checkout_url
+                if payment.transaction_reference is None:
+                    payment.transaction_reference = session_id
+            if rejected and payment.status == "PENDING":
+                payment.status = "FAILED"
             return replace(payment)
 
     def apply_webhook(
         self,
         event_id: str,
-        payment_id: str | None,
-        status: str | None,
+        payment_id: str,
+        status: str,
         reference: str | None,
-        success_matches: bool,
-    ) -> PaymentRecord | None:
+    ) -> None:
         with self._lock:
-            duplicate_event = event_id in self._webhook_event_ids
+            payment = self._payments.get(payment_id)
+            if payment is None or event_id in self._webhook_event_ids:
+                return
             self._webhook_event_ids.add(event_id)
-            payment = self._payments.get(payment_id) if payment_id else None
-            if payment is None or status is None:
-                return None
-            if status == "PAID" and not success_matches:
-                return None
-            if status == "PAID":
-                already_paid = any(
-                    item.id != payment.id
-                    and item.order_id == payment.order_id
-                    and item.status == "PAID"
-                    for item in self._payments.values()
-                )
-                if already_paid:
-                    if payment.status == "PENDING":
-                        payment.status = "FAILED"
-                    return None
-                if payment.status == "PAID":
-                    return replace(payment)
-            elif payment.status == "PAID":
-                return None
-            if duplicate_event:
-                return None
-            payment.status = status
-            if reference:
-                payment.transaction_reference = reference
-            return replace(payment) if status == "PAID" else None
-
-    def webhook_event_count(self) -> int:
-        with self._lock:
-            return len(self._webhook_event_ids)
+            if payment.status == "PAID":
+                return
+            if status == "PAID" and any(
+                other.order_id == payment.order_id and other.status == "PAID"
+                for other in self._payments.values()
+            ):
+                if payment.status == "PENDING":
+                    payment.status = "FAILED"
+                return
+            if status == "PAID" or payment.status == "PENDING":
+                payment.status = status
+                if reference:
+                    payment.transaction_reference = reference
 
 
 payment_store = PaymentStore()

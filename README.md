@@ -1,55 +1,71 @@
-# Simple Stripe Test API
+# Stripe Checkout FastAPI Demo
 
-A small FastAPI app for learning Stripe Checkout and webhooks. It uses no database, Docker, frontend, IAM, or Order Service. Payment data is held in memory and is cleared when the API restarts.
+Create a hosted Stripe Checkout Session, pay with a test card, and read the payment status after a signed webhook arrives. The demo supports USD and Cambodian riel (KHR).
 
-## Stripe Environment Setup
+## Run locally
 
-1. Copy `.env.example` to `.env`.
-2. Set `STRIPE_SECRET_KEY` to a test secret key (`sk_test_...`). The API rejects live keys.
-3. Keep `STRIPE_WEBHOOK_SECRET` empty until you start Stripe CLI below. Never commit `.env`.
-4. Start the API locally:
-
-   ```powershell
-   .\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1
-   ```
-
-5. Open `http://127.0.0.1:8000/docs`.
-
-## Stripe API Integration
-
-The API uses Stripe's Python SDK to create a hosted Checkout Session. In Swagger, call `POST /api/payments`:
-
-```json
-{
-  "order_id": "lesson-001",
-  "amount": 5.00,
-  "currency": "USD"
-}
-```
-
-`order_id` is an optional test label. Currency can be `USD` or `KHR`. Minimums are `0.50 USD` and `100 KHR`. The response contains the payment ID and Stripe `checkout_url`.
-
-## Payment Processing
-
-Open the returned `checkout_url` and use Stripe test card `4242 4242 4242 4242`, any future expiry date, and any 3-digit CVC. To try error cases, use `4000 0000 0000 0002` for a decline or `4000 0025 0000 3155` for 3D Secure authentication.
-
-The initial status is `PENDING`. Stripe's signed event updates it to `PAID`, `FAILED`, or `EXPIRED`; a return to the docs page alone does not prove payment.
-
-## Webhook Integration
-
-Install and authenticate Stripe CLI. In a separate terminal, forward events to the local webhook:
+Use Python 3.12 or later and `uv`. In PowerShell, run the following from the repository root.
 
 ```powershell
-stripe listen --events checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,checkout.session.expired --forward-to http://127.0.0.1:8000/api/payments/webhooks/stripe
+uv sync --locked
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Copy the `whsec_...` value printed by Stripe CLI into `.env` as `STRIPE_WEBHOOK_SECRET`, then restart FastAPI. The endpoint verifies `Stripe-Signature`, ignores duplicate event IDs, and checks payment ID, test label, amount, and currency before accepting success. A missing or invalid signature returns HTTP 400.
+For a pip-managed virtual environment, install the same runtime dependencies with `python -m pip install -r requirements.txt`.
 
-## Payment Management
+Set `STRIPE_SECRET_KEY` in `.env` to a Stripe test secret key starting with `sk_test_`. To receive payment updates, authenticate the Stripe CLI with `stripe login` and run this listener in a separate terminal.
 
-- `POST /api/payments` — create a test Checkout Session
-- `GET /api/payments/{id}` — read its in-memory status
-- `POST /api/payments/webhooks/stripe` — verify and process Stripe events
-- `GET /health` — health check
+```powershell
+stripe listen --events checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,checkout.session.expired,payment_intent.succeeded --forward-to http://127.0.0.1:8000/api/payments/webhooks/stripe
+```
 
-Use the payment ID returned by `POST /api/payments` with the GET endpoint. Restarting FastAPI clears all test payment and webhook records. This unauthenticated API is for local testing only; keep it bound to loopback and never expose it publicly.
+Set `STRIPE_WEBHOOK_SECRET` in `.env` to the signing secret printed by that listener. Then start one local API process and open [Swagger UI](http://127.0.0.1:8000/docs).
+
+```powershell
+uv run uvicorn main:app --host 127.0.0.1
+```
+
+The payment store, order reservations, and processed webhook IDs live in memory. A reload or restart clears them. Check the Stripe test Dashboard for any outstanding sessions before retrying an order after a restart. [Stripe CLI webhook guide](https://docs.stripe.com/webhooks)
+
+## Make a test payment
+
+Send a unique order ID so you can repeat the request if the connection drops. Omit it for a one-off test to have the API generate one.
+
+```powershell
+$api = 'http://127.0.0.1:8000'
+$body = @{ order_id='lesson-001'; amount='4000'; currency='KHR' } | ConvertTo-Json
+$payment = Invoke-RestMethod -Method Post -Uri "$api/api/payments" -ContentType 'application/json' -Body $body
+$payment.checkout_url
+```
+
+Open the returned URL. Use test card `4242 4242 4242 4242`, a future expiry, and any three-digit CVC. Stripe redirects the browser to `STRIPE_RETURN_URL`, which defaults to the local Swagger page. The signed webhook updates the payment record. [Stripe test cards](https://docs.stripe.com/testing) · [Checkout fulfillment](https://docs.stripe.com/payments/checkout/fulfill-orders)
+
+```powershell
+Invoke-RestMethod -Uri "$api/api/payments/$($payment.id)"
+```
+
+Amounts in the request are major units. The API accepts up to two decimal places and sends integer minor units to Stripe. For example, USD 5.99 becomes `599` and KHR 4,000 becomes `400000`. The demo minimums are USD 0.50 and KHR 100. The API accepts up to 12 digits in minor units. Stripe applies the limits for the payment method and settlement currency. [Stripe currency rules](https://docs.stripe.com/currencies)
+
+## Routes
+
+| Method | Path | Result |
+| --- | --- | --- |
+| POST | `/api/payments` | Create a Checkout Session or retrieve the existing pending Checkout URL for the same order and amount. |
+| GET | `/api/payments/{payment_id}` | Return the payment amount, currency, status, transaction reference, and Checkout URL. |
+| POST | `/api/payments/webhooks/stripe` | Process signed Stripe events. The existing alias `/api/stripe/webhook` also works. |
+| GET | `/health` | Check the local API process. |
+| GET | `/` | Return the service name and version. |
+
+Payments start as `PENDING`. Successful payments move to `PAID` after the webhook matches the order, payment ID, amount, and currency. An asynchronous failure gives `FAILED`, and a session expiry gives `EXPIRED`. Repeated webhook deliveries preserve the recorded result.
+
+## Retry a Checkout request
+
+If Checkout creation returns HTTP 502 with an unknown outcome, send the same `order_id`, `amount`, and `currency`. The error includes the order and payment IDs. The running API retries with the original Stripe idempotency key. A simultaneous request, conflicting amount, or already-paid order returns HTTP 409. After 24 hours, an unresolved creation requires checking the Stripe test Dashboard before attempting another session. [Stripe idempotent requests](https://docs.stripe.com/api/idempotent_requests)
+
+## Run the offline tests
+
+```powershell
+uv run python -m unittest discover -s tests -v
+```
+
+The suite mocks Checkout creation and verifies locally signed webhook payloads with the installed Stripe SDK. It covers USD and KHR amounts, uncertain outcomes, simultaneous requests, and repeated events.

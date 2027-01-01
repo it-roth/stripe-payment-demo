@@ -1,5 +1,5 @@
 [project]
-name = "stripe-payment-demo"
+name = "stripe-checkout-fastapi-demo"
 version = "0.1.0"
 description = "Stripe payment integration FastAPI service"
 readme = "README.md"

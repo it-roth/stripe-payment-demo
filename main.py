@@ -1,8 +1,7 @@
-﻿from fastapi import FastAPI
+from fastapi import FastAPI
 
 from core.config import settings
 from routers import payment
-
 
 app = FastAPI(
     title=settings.APP_NAME,
@@ -12,9 +11,9 @@ app = FastAPI(
 )
 
 
-# Register API routers
 app.include_router(payment.router)
 app.include_router(payment.stripe_router)
+
 
 @app.get("/")
 async def root():
